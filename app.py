@@ -1,4 +1,4 @@
-"""Label Print: search a Zoho Inventory PO or PR, edit brand and copies,
+"""Label Print: search a Zoho Inventory PO or PR, edit label text and copies,
 download a PDF of QR labels (3.98 x 1 in, two across) and print it."""
 import io
 import os
@@ -6,6 +6,8 @@ import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
+
+import re
 
 import pandas as pd
 import requests
@@ -15,6 +17,7 @@ from reportlab.graphics.barcode.qr import QrCodeWidget
 from reportlab.graphics.shapes import Drawing
 from reportlab.lib.units import inch
 from reportlab.lib.utils import simpleSplit
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
 
 st.set_page_config(page_title="Label Print", page_icon="🏷️", layout="wide")
@@ -147,6 +150,128 @@ def brand_from_name(name):
     return w[0].rstrip(",;:")
 
 
+# ---------------- short label names ----------------
+COLOURS = ["matte black", "glossy white", "bright white", "silver shadow", "classic white", "chrome gloss",
+           "black", "white", "red", "yellow", "blue", "green", "grey", "gray", "brown", "silver", "chrome",
+           "champagne", "zinc", "gold", "ivory", "beige", "sable", "silk", "orange", "pink", "purple", "rose gold",
+           "graphite", "anthracite", "walnut", "teak", "oak", "natural"]
+UNIT = r"(?:mm|cm|m|meters?|metre|ft|feet|inch|in|\"|kg|g|gm|l|ltr|litre|ml|w|watt|v|a|amp|ah|sqmm|sq\s?mm|tb|gb|mbps|hp|nos|pcs|pack|set|module|pole|core)"
+MEASURE = re.compile(rf"(?<![\w.])(\d+(?:[.,/⁄]\d+)?(?:\s?[xX×]\s?\d+(?:[.,/⁄]\d+)?)*\s?{UNIT}\b\.?|\d+(?:\s\d)?/\d+\s?\"?|\d+(?:\.\d+)?\")", re.I)
+CODE = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9]+(?:[-/.][A-Za-z0-9]+)*$|^[A-Z]{1,4}(?:-[A-Z0-9]+)+$|^\d{5,}$")
+GENERIC = {"with", "for", "and", "the", "of", "in", "&", "|", "-", "–", "x", "a", "to", "pack", "set", "series",
+           "new", "premium", "pro", "plus", "heavy", "duty"}
+
+
+def brand_of(name):
+    w = name.split()
+    if not w or w[0][0].isdigit():
+        return ""
+    if len(w) > 1 and f"{w[0]} {w[1]}".lower() in TWO_WORD:
+        return f"{w[0]} {w[1]}"
+    return w[0].rstrip(",;:")
+
+
+def tokens(s):
+    return [t.strip(",;:()[]") for t in re.split(r"[\s,|]+", s) if t.strip(",;:()[]")]
+
+
+def is_code(t):
+    if not CODE.match(t):
+        return False
+    if MEASURE.fullmatch(t) or re.fullmatch(r"\d+(\.\d+)?(mm|cm|m|kg|g|l|w|v|a|ah|tb|gb|mbps|hp)", t, re.I):
+        return False      # 125mm, 12W, 2TB are sizes, not model codes
+    if re.fullmatch(r"\d+(st|nd|rd|th|x|pc|pcs|pin|way|in1|in-1)", t, re.I):
+        return False
+    if re.fullmatch(r"\d+-[A-Za-z]+", t):      # 2-Door, 10-Port, 3-Core are descriptions
+        return False
+    if re.fullmatch(r"(3P\+N\+E\+FP|P[HZ]\d)", t, re.I):
+        return False
+    return True
+
+
+def short_name(name, max_len=40):
+    name = " ".join(str(name or "").replace("–", "-").replace("—", "-").split())
+    brand = brand_of(name)
+    rest = name[len(brand):].strip() if brand else name
+
+    toks = tokens(rest)
+    codes = []
+    for i, t in enumerate(toks):
+        nxt = toks[i + 1].lower() if i + 1 < len(toks) else ""
+        if t.isdigit() and nxt in {"rpm", "mah", "lumens", "lm", "nos", "pcs", "btu", "mbps"}:
+            continue
+        model_no = i < 3 and re.fullmatch(r"\d{2,4}", t) and not MEASURE.match(f"{t} {nxt}")
+        if is_code(t) or model_no:
+            # join "KA 5632" style: short letters word followed by digits
+            if i and re.fullmatch(r"[A-Z]{1,3}", toks[i - 1]) and t.isdigit():
+                t = f"{toks[i - 1]} {t}"
+            if t not in codes:
+                codes.append(t)
+
+    if codes:
+        parts = [codes[0]]
+        if len(codes) > 1 and codes[-1] != codes[0]:
+            parts.append(codes[-1])
+        out = " ".join([brand] + parts) if brand else " ".join(parts)
+    else:
+        # no model code: brand + first words of the product + sizes + colour
+        head = re.split(r"\s[-|]\s|,|\(", rest)[0]
+        words = [w for w in head.split() if w.lower() not in GENERIC and not MEASURE.fullmatch(w)][:3]
+        out = " ".join([brand] + words) if brand else " ".join(words)
+        first = variant_bits(name, exclude=out)[:1]      # main size, e.g. "1 L", "20 Kg"
+        if first:
+            out = f"{out} {first[0]}"
+    extras = variant_bits(name, exclude=out)
+    return clip(out, max_len), extras
+
+
+def variant_bits(name, exclude=""):
+    """Sizes and colour, used only when the short name alone isn't unique."""
+    bits = []
+    for m in MEASURE.finditer(name):
+        v = " ".join(m.group(0).split())
+        if v.lower() not in exclude.lower() and v not in bits:
+            bits.append(v)
+    low = name.lower()
+    for c in COLOURS:
+        if re.search(rf"\b{re.escape(c)}\b", low) and c not in " ".join(bits).lower():
+            bits.append(c.title())
+            break
+    return bits
+
+
+def clip(s, n):
+    return s if len(s) <= n else s[:n - 1].rstrip(" -,/") + "…"
+
+
+def short_names(names):
+    """Short name per item; adds sizes/colour only where two items would otherwise look the same."""
+    base = [short_name(n) for n in names]
+    out = [b[0] for b in base]
+    for extra_count in range(1, 4):
+        seen = {}
+        for i, s in enumerate(out):
+            seen.setdefault(s.lower(), []).append(i)
+        dup = [ix for ix in seen.values() if len(ix) > 1]
+        if not dup:
+            break
+        for group in dup:
+            for i in group:
+                out[i] = " ".join([base[i][0]] + base[i][1][:extra_count])
+    # last resort: add the first word that only this item's name has (Horizontal / Square, Coarse / Fine)
+    seen = {}
+    for i, s in enumerate(out):
+        seen.setdefault(s.lower(), []).append(i)
+    for group in (g for g in seen.values() if len(g) > 1):
+        word_sets = {i: set(w.lower() for w in tokens(names[i])) for i in group}
+        for i in group:
+            others = set().union(*(word_sets[j] for j in group if j != i))
+            uniq = [w for w in tokens(names[i]) if w.lower() not in others and w.lower() not in GENERIC]
+            if uniq:
+                out[i] = f"{out[i]} {uniq[0]}"
+    return out
+
+
 def lookup(q):
     number = q.strip().upper()
     if number.startswith("PR"):
@@ -190,33 +315,63 @@ def lookup(q):
     for it in items:
         it["brand"] = it["brand"] or brand_from_name(it["name"])
     doc["location"] = doc["location"] or next((i["location"] for i in items if i["location"]), "")
+    for it, short in zip(items, short_names([i["name"] for i in items])):
+        it["short"] = short
     doc["items"] = items
     return doc
 
 
 # ---------------- PDF ----------------
-def draw_label(c, x, sku, brand):
-    pad = 0.08 * inch
-    qr_size = 0.82 * inch
+def fit_lines(text, font, size, width, max_lines):
+    """Wrap text to at most max_lines; cut the last line with … if it doesn't fit."""
+    lines = simpleSplit(text, font, size, width)
+    if len(lines) <= max_lines:
+        return lines
+    lines = lines[:max_lines]
+    last = lines[-1]
+    while last and pdfmetrics.stringWidth(last + "…", font, size) > width:
+        last = last[:-1]
+    lines[-1] = last.rstrip(" ,-(") + "…"
+    return lines
+
+
+def draw_label(c, x, sku, text):
+    """QR (SKU) centred on top, text centred underneath, like the HomeRun labels."""
+    qr = 0.5 * inch
+    top = 0.07 * inch
     w = QrCodeWidget(sku, barLevel="M")
     x0, y0, x1, y1 = w.getBounds()
-    d = Drawing(qr_size, qr_size, transform=[qr_size / (x1 - x0), 0, 0, qr_size / (y1 - y0), 0, 0])
+    d = Drawing(qr, qr, transform=[qr / (x1 - x0), 0, 0, qr / (y1 - y0), 0, 0])
     d.add(w)
-    renderPDF.draw(d, c, x + pad, (PAGE_H - qr_size) / 2)
+    renderPDF.draw(d, c, x + (LABEL_W - qr) / 2, PAGE_H - top - qr)
 
-    tx = x + pad + qr_size + 0.06 * inch
-    tw = x + LABEL_W - pad - tx
-    size = 15
-    while size > 8 and c.stringWidth(sku, "Helvetica-Bold", size) > tw:
-        size -= 0.5
-    brand_lines = simpleSplit(brand, "Helvetica", 8.5, tw)[:2] if brand else []
-    block = size + len(brand_lines) * 10
-    y = (PAGE_H + block) / 2 - size * 0.8
-    c.setFont("Helvetica-Bold", size)
-    c.drawString(tx, y, sku)
-    c.setFont("Helvetica", 8.5)
-    for i, line in enumerate(brand_lines):
-        c.drawString(tx, y - 11 - i * 10, line)
+    text = " ".join(str(text or "").split())
+    if not text:
+        return
+    width = LABEL_W - 0.14 * inch
+    # Largest size that fits in 2 lines, else 3 small lines with … at the end
+    for size, max_lines in ((8, 2), (7.5, 2), (7, 2), (6.5, 3)):
+        lines = simpleSplit(text, "Helvetica", size, width)
+        if len(lines) <= max_lines:
+            break
+    else:
+        lines = fit_lines(text, "Helvetica", size, width, max_lines)
+    lead = size * 1.12
+    y = PAGE_H - top - qr - 0.025 * inch - size
+    c.setFont("Helvetica", size)
+    for line in lines:
+        c.drawCentredString(x + LABEL_W / 2, y, line)
+        y -= lead
+
+
+def preview_images(pdf_bytes, max_pages=10, scale=2.2):
+    """Render the first pages of the real PDF so the preview is exactly what prints."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        return [doc[i].render(scale=scale).to_pil() for i in range(min(len(doc), max_pages))], len(doc)
+    finally:
+        doc.close()
 
 
 def make_pdf(labels):
@@ -224,8 +379,8 @@ def make_pdf(labels):
     c = canvas.Canvas(buf, pagesize=(PAGE_W, PAGE_H))
     c.setTitle("Labels")
     for i in range(0, len(labels), 2):
-        for j, (sku, brand) in enumerate(labels[i:i + 2]):
-            draw_label(c, j * LABEL_W, sku, brand)
+        for j, (sku, text) in enumerate(labels[i:i + 2]):
+            draw_label(c, j * LABEL_W, sku, text)
         c.showPage()
     c.save()
     return buf.getvalue()
@@ -274,11 +429,31 @@ if not REFRESH_TOKEN:
     setup_screen()
 
 st.title("Label Print")
+
+TEXT_MODES = ["Short name", "Full item name", "SKU + brand"]
+
+
+def label_text(i, mode=None):
+    mode = mode or st.session_state.get("text_mode", TEXT_MODES[0])
+    if mode == "SKU + brand":
+        return " · ".join(x for x in [i["sku"], i["brand"]] if x)
+    if mode == "Full item name":
+        return i["name"]
+    return i.get("short") or i["name"]
+
+
+def on_mode_change():
+    if st.session_state.get("doc"):
+        st.session_state.table["Label text"] = [label_text(i) for i in st.session_state.doc["items"]]
+        st.session_state.ver += 1
+
+
 with st.form("search", border=False):
     c1, c2 = st.columns([5, 1])
     q = c1.text_input("PO or PR number", placeholder="e.g. PR-07886", label_visibility="collapsed")
     go = c2.form_submit_button("Search", type="primary", width="stretch")
 st.caption("A scanner gun works straight into this box. Each item starts with copies = its quantity on the document.")
+st.radio("Text under the QR code", TEXT_MODES, key="text_mode", horizontal=True, on_change=on_mode_change)
 
 if go and q.strip():
     try:
@@ -287,7 +462,7 @@ if go and q.strip():
         st.session_state.doc = doc
         st.session_state.table = pd.DataFrame([{
             "Print": bool(i["sku"]) and i["qty"] > 0,
-            "Item": i["name"], "SKU": i["sku"], "Brand": i["brand"],
+            "Item": i["name"], "SKU": i["sku"], "Label text": label_text(i),
             "Qty": f"{i['qty']:g} {i['unit']}".strip(),
             "Copies": int(round(i["qty"])),
         } for i in doc["items"]])
@@ -326,14 +501,14 @@ if doc:
         column_config={
             "Print": st.column_config.CheckboxColumn(width="small"),
             "Item": st.column_config.TextColumn(width="large"),
-            "Brand": st.column_config.TextColumn(help="Printed under the SKU. Edit if wrong."),
+            "Label text": st.column_config.TextColumn(width="large", help="Printed under the QR code. Shorten it here if you like."),
             "Copies": st.column_config.NumberColumn(min_value=0, max_value=999, step=1, width="small"),
         })
 
     st.session_state.table = edited
     rows = edited[(edited["Print"]) & (edited["SKU"].astype(str).str.len() > 0) & (edited["Copies"] > 0)]
-    labels = [(str(r.SKU), str(r.Brand or "").strip())
-              for r in rows.itertuples() for _ in range(int(r.Copies))]
+    labels = [(str(r["SKU"]), str(r["Label text"] or "").strip())
+              for _, r in rows.iterrows() for _ in range(int(r["Copies"]))]
     total = len(labels)
     st.markdown(f"### {total} labels · {len(rows)} of {len(edited)} items")
 
@@ -342,3 +517,14 @@ if doc:
         st.download_button(f"Download {total} labels (PDF)", pdf,
                            file_name=f"labels-{doc['number']}.pdf", mime="application/pdf", type="primary")
         st.caption("Open the PDF and print: your label printer, paper 3.98 × 1 in, scale 100% / Actual size.")
+
+        st.markdown("#### Preview")
+        try:
+            pages, n_pages = preview_images(pdf)
+            st.caption(f"Each strip is one 3.98 × 1 in page (two labels). "
+                       + (f"Showing the first {len(pages)} of {n_pages} pages." if n_pages > len(pages) else ""))
+            box = st.container(border=True)
+            for img in pages:
+                box.image(img, width=520)
+        except Exception:
+            st.caption("Preview isn't available right now; the PDF download still works.")
