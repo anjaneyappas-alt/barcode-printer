@@ -1,27 +1,39 @@
-"""Label Print: search a Zoho Inventory PO or PR, edit label text and copies,
-download a PDF of QR labels (3.98 x 1 in, two across) and print it."""
-import io
+"""Label Print: search a Zoho Inventory PO / PR number, SKU or item name,
+check the QR label preview, and print labels (3.98 x 1 in, two across) from a new tab."""
+import json
 import os
+import re
 import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 
-import re
-
-import pandas as pd
 import requests
 import streamlit as st
-from reportlab.graphics import renderPDF
-from reportlab.graphics.barcode.qr import QrCodeWidget
-from reportlab.graphics.shapes import Drawing
-from reportlab.lib.units import inch
-from reportlab.lib.utils import simpleSplit
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfgen import canvas
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="Label Print", page_icon="🏷️", layout="wide")
 
+st.markdown("""
+<style>
+[data-testid="stAppViewContainer"], [data-testid="stHeader"] { background: #F3F4F6; }
+#MainMenu, footer { visibility: hidden; }
+.block-container { padding-top: 1.2rem; max-width: 1200px; }
+html, body, [data-testid="stAppViewContainer"], input, button {
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+[data-testid="stTextInput"] input { min-height: 50px; font-size: 1.05rem; background: #fff;
+  border-radius: 10px; }
+[data-testid="stTextInput"] > div > div { border-radius: 10px; }
+[data-testid="stFormSubmitButton"] button, [data-testid="stButton"] button {
+  min-height: 50px; border-radius: 10px; font-weight: 600; background: #fff;
+  border: 1px solid #E5E7EB; color: #111827; }
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"] {
+  background: #2563EB; border-color: #2563EB; color: #fff; }
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover { background: #1D4ED8; border-color: #1D4ED8; }
+[data-testid="stForm"] { border: 0; padding: 0; }
+.lp-hint { color: #6B7280; font-size: .8rem; margin: -6px 0 6px; }
+</style>
+""", unsafe_allow_html=True)
 
 # ---------------- settings ----------------
 def secret(name, default=""):
@@ -41,8 +53,6 @@ CLIENT_SECRET = secret("ZOHO_CLIENT_SECRET")
 REFRESH_TOKEN = secret("ZOHO_REFRESH_TOKEN")
 APP_PASSWORD = secret("APP_PASSWORD")
 
-PAGE_W, PAGE_H = 3.98 * inch, 1.0 * inch
-LABEL_W = PAGE_W / 2
 TWO_WORD = {"asian paints", "myk laticrete", "anchor panasonic", "dr. fixit", "dr fixit",
             "action tesa", "adani acc", "cp plus", "ao smith", "jon bhandari",
             "diversey taski", "birla opus"}
@@ -208,6 +218,8 @@ def short_name(name, max_len=40):
             if t not in codes:
                 codes.append(t)
 
+    if any(re.search(r"[A-Za-z]", c) for c in codes):
+        codes = [c for c in codes if not re.fullmatch(r"\d{1,4}", c)]   # "Hi Slide 50" + HS50R2 -> keep HS50R2
     if codes:
         parts = [codes[0]]
         if len(codes) > 1 and codes[-1] != codes[0]:
@@ -321,69 +333,51 @@ def lookup(q):
     return doc
 
 
-# ---------------- PDF ----------------
-def fit_lines(text, font, size, width, max_lines):
-    """Wrap text to at most max_lines; cut the last line with … if it doesn't fit."""
-    lines = simpleSplit(text, font, size, width)
-    if len(lines) <= max_lines:
-        return lines
-    lines = lines[:max_lines]
-    last = lines[-1]
-    while last and pdfmetrics.stringWidth(last + "…", font, size) > width:
-        last = last[:-1]
-    lines[-1] = last.rstrip(" ,-(") + "…"
-    return lines
+
+def looks_like_document(q):
+    return re.fullmatch(r"(PO|PR)[-\s]?\d{3,}", q.strip().upper()) is not None
 
 
-def draw_label(c, x, sku, text):
-    """QR (SKU) centred on top, text centred underneath, like the HomeRun labels."""
-    qr = 0.5 * inch
-    top = 0.07 * inch
-    w = QrCodeWidget(sku, barLevel="M")
-    x0, y0, x1, y1 = w.getBounds()
-    d = Drawing(qr, qr, transform=[qr / (x1 - x0), 0, 0, qr / (y1 - y0), 0, 0])
-    d.add(w)
-    renderPDF.draw(d, c, x + (LABEL_W - qr) / 2, PAGE_H - top - qr)
-
-    text = " ".join(str(text or "").split())
-    if not text:
-        return
-    width = LABEL_W - 0.14 * inch
-    # Largest size that fits in 2 lines, else 3 small lines with … at the end
-    for size, max_lines in ((8, 2), (7.5, 2), (7, 2), (6.5, 3)):
-        lines = simpleSplit(text, "Helvetica", size, width)
-        if len(lines) <= max_lines:
-            break
-    else:
-        lines = fit_lines(text, "Helvetica", size, width, max_lines)
-    lead = size * 1.12
-    y = PAGE_H - top - qr - 0.025 * inch - size
-    c.setFont("Helvetica", size)
-    for line in lines:
-        c.drawCentredString(x + LABEL_W / 2, y, line)
-        y -= lead
-
-
-def preview_images(pdf_bytes, max_pages=10, scale=2.2):
-    """Render the first pages of the real PDF so the preview is exactly what prints."""
-    import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(pdf_bytes)
-    try:
-        return [doc[i].render(scale=scale).to_pil() for i in range(min(len(doc), max_pages))], len(doc)
-    finally:
-        doc.close()
+def search_items(q):
+    """Items in the inventory whose name or SKU matches what was typed."""
+    q = q.strip()
+    found = {}
+    calls = [{"search_text": q}]
+    if re.fullmatch(r"[A-Za-z0-9]{4,8}", q):
+        calls.insert(0, {"sku": q.upper()})
+    for params in calls:
+        try:
+            body = zget("/items", per_page=200, **params)
+        except ZohoError:
+            continue
+        for it in body.get("items", []):
+            if str(it.get("status", "active")).lower() != "active":
+                continue
+            found.setdefault(str(it.get("item_id") or it.get("sku")), it)
+    items = []
+    for it in found.values():
+        name = pick(it, "name", "item_name")
+        brand = pick(it, "brand", "manufacturer") or brand_from_name(name)
+        qty = pick(it, "stock_on_hand", "available_stock", "actual_available_stock") or 0
+        items.append({"name": name, "sku": pick(it, "sku"), "brand": brand, "where": brand,
+                      "qty": float(qty), "unit": pick(it, "unit"), "copies": 1})
+    items.sort(key=lambda i: i["name"].lower())
+    for it, short in zip(items, short_names([i["name"] for i in items])):
+        it["short"] = short
+    return {"kind": "search", "tag": "", "title": q,
+            "subtitle": f"{len(items)} item{'' if len(items) == 1 else 's'} matching “{q}”", "items": items}
 
 
-def make_pdf(labels):
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(PAGE_W, PAGE_H))
-    c.setTitle("Labels")
-    for i in range(0, len(labels), 2):
-        for j, (sku, text) in enumerate(labels[i:i + 2]):
-            draw_label(c, j * LABEL_W, sku, text)
-        c.showPage()
-    c.save()
-    return buf.getvalue()
+def find(q):
+    if looks_like_document(q):
+        doc = lookup(q)
+        items = [{"name": i["name"], "sku": i["sku"], "brand": i["brand"], "short": i["short"],
+                  "where": i["location"] or doc["location"], "qty": i["qty"], "unit": i["unit"],
+                  "copies": max(0, int(round(i["qty"])))} for i in doc["items"]]
+        return {"kind": "doc", "tag": doc["type"], "title": doc["number"],
+                "subtitle": " · ".join(x for x in [doc["vendor"], doc["location"], doc["date"]] if x),
+                "items": items}
+    return search_items(q)
 
 
 # ---------------- one-time setup ----------------
@@ -414,9 +408,219 @@ def setup_screen():
     st.stop()
 
 
+
+# ---------------- labels page (table, preview, print) ----------------
+LABELS_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#111827;background:#F3F4F6}
+.card{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:16px 16px 18px}
+.head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.title{display:flex;align-items:center;gap:8px}
+.tag{background:#DCFCE7;color:#166534;font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px}
+h2{margin:0;font-size:17px;font-weight:700}
+.sub{color:#6B7280;font-size:13px;margin-top:2px}
+.stat{text-align:right}.stat b{display:block;font-size:26px;line-height:1.1}.stat span{color:#6B7280;font-size:13px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 10px}
+button{font:inherit;cursor:pointer;border:1px solid #E5E7EB;background:#fff;color:#111827;border-radius:8px;min-height:40px;padding:0 14px;font-weight:500}
+button:hover{background:#F9FAFB}
+button:focus-visible,input:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
+button.primary{background:#2563EB;border-color:#2563EB;color:#fff;font-weight:600;min-height:44px;padding:0 20px}
+button.primary:hover{background:#1D4ED8}
+button:disabled{opacity:.5;cursor:not-allowed}
+.count{color:#6B7280;font-size:12px}
+.filter{margin-left:auto;width:200px;min-height:40px;border:1px solid #E5E7EB;border-radius:8px;padding:0 10px;font:inherit}
+.tbl{border:1px solid #E5E7EB;border-radius:10px;max-height:500px;overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:760px}
+th{position:sticky;top:0;background:#FAFAFA;text-align:left;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#6B7280;padding:10px 12px;border-bottom:1px solid #E5E7EB;z-index:1}
+th.r,td.r{text-align:right}
+td{padding:10px 12px;border-bottom:1px solid #F0F1F3;vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tr.off td:not(.chk){opacity:.45}
+td.chk{width:40px}td.chk input{width:16px;height:16px;accent-color:#2563EB;cursor:pointer}
+td.item{max-width:420px}
+.lt{display:flex;align-items:center;gap:6px;margin-top:4px;color:#6B7280;font-size:12px}
+.lt input{flex:1;min-width:0;border:1px dashed transparent;border-radius:6px;padding:2px 6px;font:inherit;color:#2563EB;background:transparent}
+.lt input:hover{border-color:#D1D5DB}.lt input:focus{border-style:solid;border-color:#2563EB;background:#fff;color:#111827}
+td.sku{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+td.where{color:#6B7280;font-size:13px}
+td.qty{white-space:nowrap}
+td.cp{width:120px}
+td.cp input{width:96px;min-height:36px;border:1px solid #E5E7EB;border-radius:8px;text-align:right;padding:0 10px;font:inherit}
+.link{background:none;border:0;padding:0;min-height:0;color:#2563EB;font-size:12px;font-weight:500;margin-top:4px;display:block}
+.link:hover{background:none;text-decoration:underline}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:14px}
+.settings{background:#F9FAFB;border:1px solid #E5E7EB;border-radius:10px;padding:12px;margin-top:10px;display:flex;flex-wrap:wrap;gap:16px;align-items:center;font-size:13px}
+.settings label{display:flex;align-items:center;gap:6px;cursor:pointer}
+h3{font-size:14px;margin:20px 0 4px}
+.hint{color:#6B7280;font-size:12px;margin:0}
+.pv{display:flex;flex-wrap:wrap;gap:12px;padding:12px;background:#F3F4F6;border-radius:10px;margin-top:8px;max-height:460px;overflow:auto;align-items:flex-start}
+.pvi{display:flex;flex-direction:column;align-items:center;gap:4px}
+.pvi .label{background:#fff;box-shadow:0 0 0 1px #D1D5DB;color:#000}
+.pvi small{color:#374151;font-size:12px;font-weight:600}
+.pvi small span{color:#6B7280;font-weight:400;font-family:ui-monospace,Consolas,monospace}
+.empty{color:#6B7280;padding:24px;text-align:center;width:100%}
+.page{width:3.98in;height:1in;display:flex;background:#fff;color:#000;flex:none;box-shadow:0 0 0 1px #D1D5DB}
+.label{width:1.99in;height:1in;display:flex;flex-direction:column;align-items:center;padding:.07in .07in 0;overflow:hidden;font-family:Helvetica,Arial,sans-serif;text-align:center}
+.label svg{width:.5in;height:.5in;flex:none}
+.label .t{margin-top:.03in;line-height:1.12;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical}
+</style></head><body>
+<div class="card" id="app"></div>
+<script>
+const DATA = __PAYLOAD__;
+const LABEL_CSS = `@page{size:3.98in 1in;margin:0}*{box-sizing:border-box}html,body{margin:0;background:#fff}
+.page{width:3.98in;height:1in;display:flex;break-after:page;page-break-after:always}.page:last-child{break-after:auto;page-break-after:auto}
+.label{width:1.99in;height:1in;display:flex;flex-direction:column;align-items:center;padding:.07in .07in 0;overflow:hidden;font-family:Helvetica,Arial,sans-serif;text-align:center;color:#000}
+.label svg{width:.5in;height:.5in;flex:none}.label .t{margin-top:.03in;line-height:1.12;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical}
+@media screen{body{background:#E5E7EB;padding:16px;display:flex;flex-direction:column;gap:8px;align-items:center}.page{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2)}}`;
+const $ = s => document.querySelector(s);
+const el = (t,c,x) => { const e=document.createElement(t); if(c) e.className=c; if(x!==undefined) e.textContent=x; return e; };
+let mode = "short", filterText = "";
+const items = DATA.items.map(i => ({...i, on: !!i.sku && i.copies > 0, text: null}));
+function auto(i){ if(mode==="name") return i.name; if(mode==="skubrand") return [i.sku,i.brand].filter(Boolean).join(" · "); return i.short||i.name; }
+const txt = i => i.text ?? auto(i);
+const visible = () => items.filter(i => !filterText || (i.name+" "+i.sku+" "+i.where).toLowerCase().includes(filterText));
+const fmt = n => Number.isInteger(n) ? n : +n.toFixed(2);
+
+function render(){
+  const app = $("#app"); app.textContent = "";
+  const head = el("div","head"), L = el("div"), t = el("div","title");
+  if (DATA.tag) t.appendChild(el("span","tag",DATA.tag));
+  t.appendChild(el("h2","",DATA.title)); L.append(t, el("div","sub",DATA.subtitle));
+  const st = el("div","stat"); st.id="stat"; head.append(L, st); app.appendChild(head);
+
+  const bar = el("div","bar"), b = (x,f) => { const e=el("button","",x); e.type="button"; e.onclick=f; return e; };
+  bar.append(
+    b("Select all", () => { visible().forEach(i => i.on = !!i.sku); render(); }),
+    b("Select none", () => { visible().forEach(i => i.on = false); render(); }),
+    b("Reset copies", () => { visible().forEach(i => i.copies = DATA.kind==="doc" ? Math.max(0,Math.round(i.qty)) : 1); render(); }),
+    b("Set all to 1", () => { visible().forEach(i => i.copies = 1); render(); }));
+  const cnt = el("span","count"); cnt.id="cnt"; bar.appendChild(cnt);
+  const fi = el("input","filter"); fi.placeholder="Filter rows..."; fi.value=filterText; fi.setAttribute("aria-label","Filter rows");
+  fi.oninput = () => { filterText = fi.value.trim().toLowerCase(); drawRows(); upd(); };
+  bar.appendChild(fi); app.appendChild(bar);
+
+  const box = el("div","tbl"), table = el("table"), thead = el("thead"), hr = el("tr");
+  [["",""],["Item",""],["SKU",""],["Where",""],["Qty","r"],["Copies",""]].forEach(([h,c]) => hr.appendChild(el("th",c,h)));
+  thead.appendChild(hr); table.appendChild(thead); const tb = el("tbody"); tb.id="rows"; table.appendChild(tb);
+  box.appendChild(table); app.appendChild(box);
+
+  const foot = el("div","foot");
+  const ls = el("button","link","Label settings · 3.98 × 1 in · 2-up"); ls.type="button"; ls.style.marginTop="0";
+  const pb = el("button","primary"); pb.id="pb"; pb.type="button"; pb.onclick = printLabels;
+  foot.append(ls, pb); app.appendChild(foot);
+  const set = el("div","settings"); set.hidden = true;
+  set.appendChild(el("strong","","Text under the QR:"));
+  [["short","Short name"],["name","Full item name"],["skubrand","SKU + brand"]].forEach(([v,l]) => {
+    const lab = el("label"), r = el("input"); r.type="radio"; r.name="mode"; r.value=v; r.checked = mode===v;
+    r.onchange = () => { mode = v; items.forEach(i => i.text = null); drawRows(); upd(); };
+    lab.append(r, document.createTextNode(l)); set.appendChild(lab); });
+  ls.onclick = () => { set.hidden = !set.hidden; };
+  app.appendChild(set);
+
+  app.appendChild(el("h3","","Label preview"));
+  app.appendChild(el("p","hint","One label per item at real size (1.99 × 1 in), with how many copies print. Printing puts two labels on each 3.98 × 1 in page."));
+  const pv = el("div","pv"); pv.id="pv"; app.appendChild(pv);
+  drawRows(); upd();
+}
+
+function drawRows(){
+  const tb = $("#rows"); tb.textContent = "";
+  const list = visible();
+  if (!list.length){ const tr=el("tr"), td=el("td","empty", items.length ? "No rows match the filter." : "Nothing found."); td.colSpan=6; tr.appendChild(td); tb.appendChild(tr); return; }
+  list.forEach(i => {
+    const tr = el("tr", i.on ? "" : "off");
+    const c0 = el("td","chk"), cb = el("input"); cb.type="checkbox"; cb.checked=i.on; cb.disabled=!i.sku;
+    cb.setAttribute("aria-label","Print "+(i.sku||i.name)); cb.onchange = () => { i.on = cb.checked; tr.className = i.on ? "" : "off"; upd(); };
+    c0.appendChild(cb);
+    const c1 = el("td","item"); c1.appendChild(el("div","",i.name));
+    const lt = el("div","lt"); lt.appendChild(el("span","","Label:"));
+    const li = el("input"); li.value = txt(i); li.setAttribute("aria-label","Label text for "+i.sku);
+    li.oninput = () => { i.text = li.value; upd(); }; lt.appendChild(li); c1.appendChild(lt);
+    const c5 = el("td","cp"), ci = el("input"); ci.type="number"; ci.min=0; ci.max=999; ci.value=i.copies; ci.setAttribute("aria-label","Copies of "+i.sku);
+    ci.oninput = () => { i.copies = Math.max(0, Math.min(999, parseInt(ci.value)||0)); upd(); };
+    const ca = el("button","link","Copy to all"); ca.type="button"; ca.onclick = () => { visible().forEach(x => x.copies = i.copies); drawRows(); upd(); };
+    c5.append(ci, ca);
+    tr.append(c0, c1, el("td","sku",i.sku||"—"), el("td","where",i.where||""), el("td","qty r", fmt(i.qty)+(i.unit?" "+i.unit:"")), c5);
+    tb.appendChild(tr);
+  });
+}
+
+function labelList(){ const a=[]; items.forEach(i => { if(i.on && i.sku && i.copies>0) for(let k=0;k<i.copies;k++) a.push(i); }); return a; }
+function upd(){
+  const a = labelList(), n = a.length, sel = items.filter(i => i.on && i.copies>0).length;
+  const st = $("#stat"); st.textContent=""; st.append(el("b","",String(n)), el("span","",`labels · ${sel} item${sel===1?"":"s"}`));
+  $("#cnt").textContent = `${items.filter(i=>i.on).length} of ${items.length} selected`;
+  const pb = $("#pb"); pb.disabled = !n; pb.textContent = n ? `Print ${n} label${n===1?"":"s"}` : "Print labels";
+  const pv = $("#pv"); pv.innerHTML = "";
+  const chosen = items.filter(i => i.on && i.sku && i.copies > 0);
+  if (!chosen.length){ pv.appendChild(el("div","empty","No labels selected.")); return; }
+  pv.innerHTML = chosen.map(i => `<div class="pvi">${labelHTML(i)}<small>× ${i.copies} <span>${esc(i.sku)}</span></small></div>`).join("");
+}
+
+const qrCache = {};
+function qrSVG(s){
+  if(!qrCache[s]){ const q=qrcode(0,"M"); q.addData(s); q.make(); const n=q.getModuleCount(); let d="";
+    for(let y=0;y<n;y++) for(let x=0;x<n;x++) if(q.isDark(y,x)) d+=`M${x+1} ${y+1}h1v1h-1z`;
+    qrCache[s] = `<svg viewBox="0 0 ${n+2} ${n+2}" shape-rendering="crispEdges"><path d="${d}"/></svg>`; }
+  return qrCache[s];
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function labelHTML(i){
+  const t = (txt(i)||"").trim(), len = t.length, pt = len<=60?8:len<=75?7.5:len<=90?7:6.5;
+  return `<div class="label">${qrSVG(i.sku)}${t?`<div class="t" style="font-size:${pt}pt;-webkit-line-clamp:${pt<7?3:2}">${esc(t)}</div>`:""}</div>`;
+}
+function pagesHTML(a){ let h=""; for(let p=0;p<a.length;p+=2) h += `<div class="page">${labelHTML(a[p])}${a[p+1]?labelHTML(a[p+1]):""}</div>`; return h; }
+
+function printLabels(){
+  const a = labelList(); if(!a.length) return;
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(DATA.title)} · ${a.length} labels</title><style>${LABEL_CSS}</style></head>
+<body>${pagesHTML(a)}<script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script></body></html>`;
+  const url = URL.createObjectURL(new Blob([html], {type:"text/html"}));
+  const w = window.open(url, "_blank");
+  if (!w){ // pop-up blocked: print from here instead
+    const f = document.createElement("iframe"); f.style.cssText="position:fixed;width:0;height:0;border:0";
+    document.body.appendChild(f); f.contentDocument.open(); f.contentDocument.write(html.replace("window.onload","window.__x")); f.contentDocument.close();
+    setTimeout(() => f.contentWindow.print(), 400);
+  }
+}
+render();
+</script></body></html>"""
+
+
+def show_labels(result):
+    payload = json.dumps(result, ensure_ascii=False).replace("</", "<\\/")
+    rows = min(len(result["items"]), 7)
+    height = 230 + max(rows, 1) * 72 + 520
+    components.html(LABELS_HTML.replace("__PAYLOAD__", payload), height=height, scrolling=True)
+
+
+# ---------------- scanning with the camera ----------------
+def decode_image(file):
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return ""
+    img = cv2.imdecode(np.frombuffer(file.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return ""
+    text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+    if text:
+        return text.strip()
+    try:
+        ok, info, _, _ = cv2.barcode.BarcodeDetector().detectAndDecode(img)
+        vals = [v for v in (info if isinstance(info, (list, tuple)) else [info]) if v]
+        return vals[0].strip() if vals else ""
+    except Exception:
+        return ""
+
+
 # ---------------- app ----------------
 if APP_PASSWORD and not st.session_state.get("authed"):
-    st.title("Label Print")
+    st.subheader("Label Print")
     pw = st.text_input("Password", type="password")
     if pw:
         if pw == APP_PASSWORD:
@@ -428,103 +632,65 @@ if APP_PASSWORD and not st.session_state.get("authed"):
 if not REFRESH_TOKEN:
     setup_screen()
 
-st.title("Label Print")
 
-TEXT_MODES = ["Short name", "Full item name", "SKU + brand"]
-
-
-def label_text(i, mode=None):
-    mode = mode or st.session_state.get("text_mode", TEXT_MODES[0])
-    if mode == "SKU + brand":
-        return " · ".join(x for x in [i["sku"], i["brand"]] if x)
-    if mode == "Full item name":
-        return i["name"]
-    return i.get("short") or i["name"]
+def on_search():
+    st.session_state.run_q = st.session_state.q
 
 
-def on_mode_change():
-    if st.session_state.get("doc"):
-        st.session_state.table["Label text"] = [label_text(i) for i in st.session_state.doc["items"]]
-        st.session_state.ver += 1
+def on_clear():
+    st.session_state.q = ""
+    st.session_state.last_q = ""
+    st.session_state.pop("result", None)
+    st.session_state.scan = False
+
+
+def on_scan():
+    st.session_state.scan = not st.session_state.get("scan", False)
 
 
 with st.form("search", border=False):
-    c1, c2 = st.columns([5, 1])
-    q = c1.text_input("PO or PR number", placeholder="e.g. PR-07886", label_visibility="collapsed")
-    go = c2.form_submit_button("Search", type="primary", width="stretch")
-st.caption("A scanner gun works straight into this box. Each item starts with copies = its quantity on the document.")
-st.radio("Text under the QR code", TEXT_MODES, key="text_mode", horizontal=True, on_change=on_mode_change)
+    c1, c2, c3, c4 = st.columns([10, 1.4, 1.1, 1.1], vertical_alignment="bottom", gap="small")
+    c1.text_input("Search", key="q", label_visibility="collapsed",
+                  placeholder="PO / PR number, SKU or item name")
+    c2.form_submit_button("Search", type="primary", on_click=on_search, width="stretch")
+    c3.form_submit_button("Scan", on_click=on_scan, width="stretch")
+    c4.form_submit_button("Clear", on_click=on_clear, width="stretch")
+st.markdown('<p class="lp-hint">A scanner gun works straight into this box. Document number → its line items '
+            'with document quantity. SKU or item name → matching items from the inventory, 1 copy each.</p>',
+            unsafe_allow_html=True)
 
-if go and q.strip():
+if st.session_state.get("scan"):
+    shot = st.camera_input("Point the camera at a QR code or barcode", key="cam")
+    if shot is not None:
+        code = decode_image(shot)
+        if code:
+            st.session_state.scan = False
+            st.session_state.run_q = code
+            st.session_state.pop("cam", None)
+            st.rerun()
+        st.warning("Couldn’t read a code in that photo. Hold it closer and steady, then take another.")
+
+q = st.session_state.pop("run_q", "").strip()
+# Enter in the box (or a scanner gun's Enter) submits the form too: run a search when the text changed
+typed = st.session_state.get("q", "").strip()
+if not q and typed and typed != st.session_state.get("last_q"):
+    q = typed
+if q:
+    st.session_state.last_q = q
+if q:
     try:
         with st.spinner("Fetching from Zoho…"):
-            doc = lookup(q)
-        st.session_state.doc = doc
-        st.session_state.table = pd.DataFrame([{
-            "Print": bool(i["sku"]) and i["qty"] > 0,
-            "Item": i["name"], "SKU": i["sku"], "Label text": label_text(i),
-            "Qty": f"{i['qty']:g} {i['unit']}".strip(),
-            "Copies": int(round(i["qty"])),
-        } for i in doc["items"]])
-        st.session_state.ver = st.session_state.get("ver", 0) + 1
+            st.session_state.result = find(q)
     except ZohoError as e:
+        st.session_state.pop("result", None)
         st.error(str(e))
     except requests.RequestException:
+        st.session_state.pop("result", None)
         st.error("Couldn't reach Zoho. Try again in a moment.")
 
-doc = st.session_state.get("doc")
-if doc:
-    df = st.session_state.table
-    st.subheader(f"{doc['type']} · {doc['number']}")
-    st.caption(" · ".join(x for x in [doc["vendor"], doc["location"], doc["date"]] if x))
-
-    def bulk(action):
-        t = st.session_state.table
-        if action == "all":
-            t["Print"] = t["SKU"].astype(str).str.len() > 0
-        elif action == "none":
-            t["Print"] = False
-        elif action == "reset":
-            t["Copies"] = [int(round(i["qty"])) for i in st.session_state.doc["items"]]
-        elif action == "one":
-            t["Copies"] = 1
-        st.session_state.ver += 1  # fresh editor so it shows the new values
-
-    cols = st.columns([1, 1, 1, 1, 3])
-    for col, (label, action) in zip(cols, [("Select all", "all"), ("Select none", "none"),
-                                           ("Reset copies", "reset"), ("Set all to 1", "one")]):
-        col.button(label, key=f"bulk_{action}", on_click=bulk, args=(action,), width="stretch")
-
-    edited = st.data_editor(
-        df, key=f"editor_{st.session_state.ver}", hide_index=True, width="stretch",
-        disabled=["Item", "SKU", "Qty"],
-        column_config={
-            "Print": st.column_config.CheckboxColumn(width="small"),
-            "Item": st.column_config.TextColumn(width="large"),
-            "Label text": st.column_config.TextColumn(width="large", help="Printed under the QR code. Shorten it here if you like."),
-            "Copies": st.column_config.NumberColumn(min_value=0, max_value=999, step=1, width="small"),
-        })
-
-    st.session_state.table = edited
-    rows = edited[(edited["Print"]) & (edited["SKU"].astype(str).str.len() > 0) & (edited["Copies"] > 0)]
-    labels = [(str(r["SKU"]), str(r["Label text"] or "").strip())
-              for _, r in rows.iterrows() for _ in range(int(r["Copies"]))]
-    total = len(labels)
-    st.markdown(f"### {total} labels · {len(rows)} of {len(edited)} items")
-
-    if total:
-        pdf = make_pdf(labels)
-        st.download_button(f"Download {total} labels (PDF)", pdf,
-                           file_name=f"labels-{doc['number']}.pdf", mime="application/pdf", type="primary")
-        st.caption("Open the PDF and print: your label printer, paper 3.98 × 1 in, scale 100% / Actual size.")
-
-        st.markdown("#### Preview")
-        try:
-            pages, n_pages = preview_images(pdf)
-            st.caption(f"Each strip is one 3.98 × 1 in page (two labels). "
-                       + (f"Showing the first {len(pages)} of {n_pages} pages." if n_pages > len(pages) else ""))
-            box = st.container(border=True)
-            for img in pages:
-                box.image(img, width=520)
-        except Exception:
-            st.caption("Preview isn't available right now; the PDF download still works.")
+result = st.session_state.get("result")
+if result:
+    if not result["items"]:
+        st.info(f"Nothing in Zoho matches “{result['title']}”. Try part of the name, or the SKU.")
+    else:
+        show_labels(result)
