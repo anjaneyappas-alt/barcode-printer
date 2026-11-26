@@ -16,22 +16,26 @@ st.set_page_config(page_title="Label Print", page_icon="🏷️", layout="wide")
 
 st.markdown("""
 <style>
-[data-testid="stAppViewContainer"], [data-testid="stHeader"] { background: #F3F4F6; }
-#MainMenu, footer { visibility: hidden; }
-.block-container { padding-top: 1.2rem; max-width: 1200px; }
+@import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700;800&display=swap');
+[data-testid="stAppViewContainer"] { background: #EEF2F6; }
+[data-testid="stHeader"] { display: none; }              /* stops Streamlit's top bar covering the search row */
+[data-testid="stToolbar"], #MainMenu, footer { visibility: hidden; }
+.block-container { padding-top: 2rem; max-width: 1240px; }
 html, body, [data-testid="stAppViewContainer"], input, button {
-  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-[data-testid="stTextInput"] input { min-height: 50px; font-size: 1.05rem; background: #fff;
-  border-radius: 10px; }
-[data-testid="stTextInput"] > div > div { border-radius: 10px; }
+  font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; }
+.lp-title { font-size: 2.1rem; font-weight: 800; color: #0F172A; margin: 18px 0 2px; letter-spacing: -.01em; }
+.lp-sub { color: #475569; margin: 0 0 14px; }
+[data-testid="stTextInput"] input { min-height: 48px; font-size: 1.02rem; background: #fff; border-radius: 10px;
+  padding-left: 40px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' fill='none' stroke='%2364748B' stroke-width='2' stroke-linecap='round' viewBox='0 0 24 24'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cpath d='m21 21-4.3-4.3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: 14px center; }
+[data-testid="stTextInput"] > div, [data-testid="stTextInput"] > div > div { border-radius: 10px; border-color: #CBD5E1; }
 [data-testid="stFormSubmitButton"] button, [data-testid="stButton"] button {
-  min-height: 50px; border-radius: 10px; font-weight: 600; background: #fff;
-  border: 1px solid #E5E7EB; color: #111827; }
-[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"] {
-  background: #2563EB; border-color: #2563EB; color: #fff; }
-[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover { background: #1D4ED8; border-color: #1D4ED8; }
+  min-height: 48px; border-radius: 10px; font-weight: 600; background: #fff; border: 1px solid #CBD5E1; color: #0F172A; }
+[data-testid="stFormSubmitButton"] button:hover { border-color: #94A3B8; color: #0F172A; }
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"] { background: #0F172A; border-color: #0F172A; color: #fff; }
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover { background: #1E293B; border-color: #1E293B; color: #fff; }
 [data-testid="stForm"] { border: 0; padding: 0; }
-.lp-hint { color: #6B7280; font-size: .8rem; margin: -6px 0 6px; }
+.lp-hint { color: #64748B; font-size: .85rem; margin: -4px 0 8px; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -411,52 +415,58 @@ def setup_screen():
 
 # ---------------- labels page (table, preview, print) ----------------
 LABELS_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#111827;background:#F3F4F6}
-.card{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:16px 16px 18px}
+body{margin:0;font:15px/1.45 "Source Sans 3",system-ui,-apple-system,"Segoe UI",sans-serif;color:#0F172A;background:#EEF2F6}
+.num{font-family:ui-monospace,"SF Mono",Consolas,monospace}
+.card{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:20px}
 .head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .title{display:flex;align-items:center;gap:8px}
-.tag{background:#DCFCE7;color:#166534;font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px}
-h2{margin:0;font-size:17px;font-weight:700}
-.sub{color:#6B7280;font-size:13px;margin-top:2px}
-.stat{text-align:right}.stat b{display:block;font-size:26px;line-height:1.1}.stat span{color:#6B7280;font-size:13px}
+.tag{background:#DCFCE7;color:#166534;font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px}
+h2{margin:0;font-size:20px;font-weight:700}
+.sub{color:#475569;font-size:14px;margin-top:2px}
+.stat{text-align:right}.stat b{display:block;font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:30px;line-height:1.1;font-weight:700}.stat span{color:#64748B;font-size:13px}
 .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 10px}
-button{font:inherit;cursor:pointer;border:1px solid #E5E7EB;background:#fff;color:#111827;border-radius:8px;min-height:40px;padding:0 14px;font-weight:500}
-button:hover{background:#F9FAFB}
+button{font:inherit;cursor:pointer;border:1px solid #CBD5E1;background:#fff;color:#0F172A;border-radius:10px;min-height:40px;padding:0 14px;font-weight:600}
+button:hover{background:#F8FAFC;border-color:#94A3B8}
 button:focus-visible,input:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
-button.primary{background:#2563EB;border-color:#2563EB;color:#fff;font-weight:600;min-height:44px;padding:0 20px}
-button.primary:hover{background:#1D4ED8}
+button.primary{background:#0F172A;border-color:#0F172A;color:#fff;font-weight:700;min-height:46px;padding:0 22px}
+button.primary:hover{background:#1E293B;border-color:#1E293B}
 button:disabled{opacity:.5;cursor:not-allowed}
-.count{color:#6B7280;font-size:12px}
-.filter{margin-left:auto;width:200px;min-height:40px;border:1px solid #E5E7EB;border-radius:8px;padding:0 10px;font:inherit}
-.tbl{border:1px solid #E5E7EB;border-radius:10px;max-height:500px;overflow:auto}
+.count{color:#64748B;font-size:13px}
+.filter{margin-left:auto;width:220px;min-height:40px;border:1px solid #CBD5E1;border-radius:10px;padding:0 12px;font:inherit}
+.tbl{border:1px solid #CBD5E1;border-radius:6px;max-height:500px;overflow:auto}
 table{width:100%;border-collapse:collapse;min-width:760px}
-th{position:sticky;top:0;background:#FAFAFA;text-align:left;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#6B7280;padding:10px 12px;border-bottom:1px solid #E5E7EB;z-index:1}
+th{position:sticky;top:0;background:#F1F5F9;text-align:center;font-size:14px;font-weight:700;color:#0F172A;padding:11px 12px;border-bottom:1px solid #CBD5E1;border-right:1px solid #E2E8F0;z-index:1}
+th:last-child{border-right:0}
 th.r,td.r{text-align:right}
-td{padding:10px 12px;border-bottom:1px solid #F0F1F3;vertical-align:middle}
+td{padding:10px 12px;border-bottom:1px solid #E2E8F0;border-right:1px solid #E2E8F0;vertical-align:middle}
+td:last-child{border-right:0}
+tbody tr:hover td{background:#F8FAFC}
 tr:last-child td{border-bottom:0}
 tr.off td:not(.chk){opacity:.45}
-td.chk{width:40px}td.chk input{width:16px;height:16px;accent-color:#2563EB;cursor:pointer}
+td.chk{width:44px;text-align:center}td.chk input{width:16px;height:16px;accent-color:#0F172A;cursor:pointer}
 td.item{max-width:420px}
 .lt{display:flex;align-items:center;gap:6px;margin-top:4px;color:#6B7280;font-size:12px}
 .lt input{flex:1;min-width:0;border:1px dashed transparent;border-radius:6px;padding:2px 6px;font:inherit;color:#2563EB;background:transparent}
 .lt input:hover{border-color:#D1D5DB}.lt input:focus{border-style:solid;border-color:#2563EB;background:#fff;color:#111827}
-td.sku{font-family:ui-monospace,Consolas,monospace;font-size:12px}
-td.where{color:#6B7280;font-size:13px}
-td.qty{white-space:nowrap}
+td.sku{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:13px;text-align:center}
+td.where{color:#334155;font-size:14px}
+td.qty{white-space:nowrap;font-family:ui-monospace,"SF Mono",Consolas,monospace}
 td.cp{width:120px}
-td.cp input{width:96px;min-height:36px;border:1px solid #E5E7EB;border-radius:8px;text-align:right;padding:0 10px;font:inherit}
+td.cp{text-align:center}
+td.cp input{width:96px;min-height:36px;border:1px solid #CBD5E1;border-radius:8px;text-align:right;padding:0 10px;font:inherit;font-family:ui-monospace,"SF Mono",Consolas,monospace}
 .link{background:none;border:0;padding:0;min-height:0;color:#2563EB;font-size:12px;font-weight:500;margin-top:4px;display:block}
 .link:hover{background:none;text-decoration:underline}
 .foot{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:14px}
-.settings{background:#F9FAFB;border:1px solid #E5E7EB;border-radius:10px;padding:12px;margin-top:10px;display:flex;flex-wrap:wrap;gap:16px;align-items:center;font-size:13px}
+.settings{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px;margin-top:10px;display:flex;flex-wrap:wrap;gap:16px;align-items:center;font-size:13px}
 .settings label{display:flex;align-items:center;gap:6px;cursor:pointer}
-h3{font-size:14px;margin:20px 0 4px}
-.hint{color:#6B7280;font-size:12px;margin:0}
-.pv{display:flex;flex-wrap:wrap;gap:12px;padding:12px;background:#F3F4F6;border-radius:10px;margin-top:8px;max-height:460px;overflow:auto;align-items:flex-start}
+h3{font-size:18px;font-weight:700;margin:24px 0 2px}
+.hint{color:#64748B;font-size:13px;margin:0}
+.pv{display:flex;flex-wrap:wrap;gap:12px;padding:14px;background:#EEF2F6;border-radius:10px;margin-top:8px;max-height:460px;overflow:auto;align-items:flex-start}
 .pvi{display:flex;flex-direction:column;align-items:center;gap:4px}
 .pvi .label{background:#fff;box-shadow:0 0 0 1px #D1D5DB;color:#000}
 .pvi small{color:#374151;font-size:12px;font-weight:600}
@@ -576,7 +586,8 @@ function pagesHTML(a){ let h=""; for(let p=0;p<a.length;p+=2) h += `<div class="
 
 function printLabels(){
   const a = labelList(); if(!a.length) return;
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(DATA.title)} · ${a.length} labels</title><style>${LABEL_CSS}</style></head>
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700;800&display=swap" rel="stylesheet"><title>${esc(DATA.title)} · ${a.length} labels</title><style>${LABEL_CSS}</style></head>
 <body>${pagesHTML(a)}<script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script></body></html>`;
   const url = URL.createObjectURL(new Blob([html], {type:"text/html"}));
   const w = window.open(url, "_blank");
@@ -657,6 +668,8 @@ with st.form("search", border=False):
     c4.form_submit_button("Clear", on_click=on_clear, width="stretch")
 st.markdown('<p class="lp-hint">A scanner gun works straight into this box. Document number → its line items '
             'with document quantity. SKU or item name → matching items from the inventory, 1 copy each.</p>',
+            unsafe_allow_html=True)
+st.markdown('<div class="lp-title">Label Print</div><p class="lp-sub">QR labels for POs, PRs and any item in Zoho · 3.98 × 1 in, two across.</p>',
             unsafe_allow_html=True)
 
 if st.session_state.get("scan"):
